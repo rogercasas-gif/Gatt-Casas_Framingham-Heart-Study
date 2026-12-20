@@ -1,0 +1,792 @@
+---
+title: "What a Published Risk Score Can Teach the LASSO"
+subtitle: "Analysis notebook for SCORE2-informed selection and latent risk profiles in the Framingham Heart Study"
+author: "Julian Gatt and Roger Casas"
+date: "December 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include = FALSE, cache = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.align = "center",
+                      fig.width = 7, fig.height = 4, dpi = 110, cache = TRUE, autodep = TRUE, cache.path = "cache/")
+library(glmnet)
+library(mgcv)
+library(modelSelection)
+library(selectiveInference)
+library(mclust)
+library(lme4)
+library(knitr)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+select <- dplyr::select
+
+theme_set(theme_bw(base_size = 10))
+dir.create("figures", showWarnings = FALSE)
+dir.create("results", showWarnings = FALSE)
+save_fig <- function(p, name, w = 6.5, h = 3.4) ggsave(file.path("figures", paste0(name, ".pdf")), p, width = w, height = h)
+```
+
+This notebook produces every number, table and figure in the report. Since the report motivates the methods and interprets the results, the notes here stay brief and focus on how each step is implemented. Chunks are cached, so a clean knit takes about half an hour, mostly in the cross-validation loops, while later knits reuse the stored results.
+
+# Data
+
+The teaching extract is loaded from the R package `riskCommunicator`. Sex is recoded as an indicator, missing cigarettes per day is set to zero for non-smokers, and missing antihypertensive treatment is carried forward within each participant.
+
+```{r data}
+data("framingham", package = "riskCommunicator")
+fr <- framingham %>%
+  arrange(RANDID, PERIOD) %>%
+  mutate(MALE = as.integer(SEX == 1),
+         CIGPDAY = if_else(is.na(CIGPDAY) & CURSMOKE == 0, 0, CIGPDAY)) %>%
+  group_by(RANDID) %>%
+  fill(BPMEDS, .direction = "down") %>%
+  ungroup()
+
+c(records = nrow(fr), participants = n_distinct(fr$RANDID))
+table(exam = fr$PERIOD)
+```
+
+The analysis cohort is the first examination of participants free of coronary heart disease and stroke. A first CVD event within 3,652 days defines the outcome, and deaths from other causes count as non-events. The table compares the complete cases with those excluded for a missing predictor.
+
+```{r cohort}
+f13 <- c("AGE", "MALE", "SYSBP", "DIABP", "TOTCHOL", "BMI", "GLUCOSE", "DIABETES",
+         "CURSMOKE", "CIGPDAY", "HEARTRTE", "BPMEDS", "educ")
+
+base <- fr %>%
+  filter(PERIOD == 1, PREVCHD == 0, PREVSTRK == 0) %>%
+  mutate(Y = as.integer(CVD == 1 & TIMECVD <= 3652),
+         other_death = as.integer(Y == 0 & DEATH == 1 & TIMEDTH <= 3652))
+
+colSums(is.na(base[, f13]))
+d1 <- base %>% filter(if_all(all_of(f13), ~ !is.na(.x)))
+
+base %>%
+  mutate(sample = if_else(RANDID %in% d1$RANDID, "complete case", "excluded")) %>%
+  group_by(sample) %>%
+  summarise(n = n(), events = sum(Y), cvd10 = mean(Y), age = mean(AGE), men = mean(MALE)) %>%
+  kable(digits = 3)
+```
+
+Baseline characteristics by sex (Table A1 of the report):
+
+```{r table1}
+d1 %>%
+  mutate(Sex = if_else(MALE == 1, "Men", "Women")) %>%
+  group_by(Sex) %>%
+  summarise(n = n(),
+            across(c(AGE, SYSBP, DIABP, TOTCHOL, BMI, GLUCOSE, HEARTRTE, CIGPDAY),
+                   ~ sprintf("%.1f (%.1f)", mean(.x), sd(.x))),
+            across(c(CURSMOKE, DIABETES, BPMEDS, Y), ~ sprintf("%.1f%%", 100 * mean(.x)))) %>%
+  pivot_longer(-Sex, names_to = "Variable", values_transform = as.character) %>%
+  pivot_wider(names_from = Sex, values_from = value) %>%
+  kable()
+```
+
+# A first look at the cohort
+
+Observed ten-year risk by octile and sex on the logit scale (Figure 2 of the report), where a linear logistic predictor would draw straight lines, followed by the correlations among the predictors and the within-person course of systolic pressure (Figure 3).
+
+```{r eda-gradients, fig.height = 4}
+eda_vars <- c(AGE = "Age (years)", SYSBP = "Systolic BP (mmHg)", TOTCHOL = "Cholesterol (mg/dL)",
+              BMI = "BMI (kg/m2)", GLUCOSE = "Glucose (mg/dL)", HEARTRTE = "Heart rate (bpm)")
+grad <- d1 %>%
+  mutate(Sex = if_else(MALE == 1, "Men", "Women")) %>%
+  select(Sex, Y, all_of(names(eda_vars))) %>%
+  pivot_longer(all_of(names(eda_vars)), names_to = "variable", values_to = "value") %>%
+  group_by(variable, Sex) %>%
+  mutate(bin = ntile(value, 8)) %>%
+  group_by(variable, Sex, bin) %>%
+  summarise(x = median(value), events = sum(Y), n = n(), .groups = "drop") %>%
+  mutate(risk = (events + 0.5) / (n + 1), se = sqrt(risk * (1 - risk) / n),
+         variable = factor(eda_vars[variable], levels = eda_vars))
+
+p_grad <- ggplot(grad, aes(x, risk, colour = Sex)) +
+  geom_line() +
+  geom_pointrange(aes(ymin = pmax(risk - 1.96 * se, 0.005), ymax = risk + 1.96 * se), size = 0.15) +
+  facet_wrap(~ variable, scales = "free_x", nrow = 2) +
+  scale_y_continuous(trans = "logit", labels = scales::percent, breaks = c(0.02, 0.05, 0.1, 0.2, 0.4)) +
+  scale_colour_manual(values = c(Men = "#00859B", Women = "#E07A5F")) +
+  labs(x = "Octile median", y = "Observed 10-year CVD risk (logit scale)", colour = NULL) +
+  theme(legend.position = "top")
+p_grad
+save_fig(p_grad, "fig_eda_gradients", 6.5, 3.6)
+```
+
+```{r eda-corr, fig.height = 3.6, fig.width = 3.8}
+short <- c(AGE = "Age", MALE = "Male", SYSBP = "SBP", DIABP = "DBP", TOTCHOL = "Chol", BMI = "BMI",
+           GLUCOSE = "Glucose", DIABETES = "Diabetes", CURSMOKE = "Smoker", CIGPDAY = "Cig/day",
+           HEARTRTE = "Heart rate", BPMEDS = "BP meds", educ = "Educ")
+cmat <- cor(d1[, f13])
+ord_c <- hclust(as.dist(1 - abs(cmat)))$order
+cm <- cmat[ord_c, ord_c]
+dimnames(cm) <- list(short[rownames(cm)], short[colnames(cm)])
+cm[upper.tri(cm, diag = TRUE)] <- NA
+p_corr <- as.data.frame(as.table(cm)) %>%
+  setNames(c("a", "b", "r")) %>%
+  filter(!is.na(r)) %>%
+  ggplot(aes(a, b, fill = r)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = ifelse(abs(r) >= 0.2, sprintf("%.1f", r), "")), size = 2) +
+  scale_fill_gradient2(low = "#E07A5F", mid = "white", high = "#00859B", limits = c(-1, 1)) +
+  labs(x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5), axis.text = element_text(size = 7),
+        panel.grid = element_blank(), legend.position = "none")
+p_corr
+round(c(bp = cmat["SYSBP", "DIABP"], smoke = cmat["CURSMOKE", "CIGPDAY"], diab = cmat["DIABETES", "GLUCOSE"]), 2)
+save_fig(p_corr, "fig_eda_corr", 2.8, 2.8)
+```
+
+```{r eda-trajectories, fig.height = 3.2}
+traj <- fr %>%
+  filter(RANDID %in% d1$RANDID, !is.na(SYSBP)) %>%
+  mutate(Sex = if_else(MALE == 1, "Men", "Women"))
+set.seed(5)
+ids <- sample(unique(traj$RANDID[traj$PERIOD == 3]), 120)
+p_traj <- ggplot(traj, aes(AGE, SYSBP)) +
+  geom_line(data = filter(traj, RANDID %in% ids), aes(group = RANDID), alpha = 0.25, colour = "grey40") +
+  geom_smooth(aes(colour = Sex), method = "loess", se = FALSE, linewidth = 1) +
+  scale_colour_manual(values = c(Men = "#00859B", Women = "#E07A5F")) +
+  labs(x = "Age at examination", y = "Systolic BP (mmHg)", colour = NULL) +
+  theme(legend.position = "top")
+
+w13 <- traj %>%
+  select(RANDID, PERIOD, SYSBP) %>%
+  pivot_wider(names_from = PERIOD, values_from = SYSBP, names_prefix = "e") %>%
+  filter(!is.na(e1), !is.na(e3))
+p_rtm <- ggplot(w13, aes(e1, e3)) +
+  geom_point(alpha = 0.12, size = 0.6) +
+  geom_abline(linetype = 2) +
+  geom_smooth(method = "lm", colour = "#00859B") +
+  labs(x = "Systolic BP at exam 1", y = "Systolic BP at exam 3")
+p_traj
+p_rtm
+c(r = cor(w13$e1, w13$e3), slope = unname(coef(lm(e3 ~ e1, w13))[2]))
+save_fig(p_traj, "fig_eda_traj", 2.7, 2.7)
+save_fig(p_rtm, "fig_eda_rtm", 2.4, 2.7)
+```
+
+Risk climbs almost linearly with age, systolic pressure and cholesterol, while three pairs of predictors are strongly correlated and readings at exam 3 drift back towards the mean of those at exam 1. Section 3 of the report discusses what each of these patterns implies for the models.
+
+# Part 1: Letting SCORE2 set the penalties
+
+## Design matrix
+
+Main effects and pairwise interactions of the standardised factors, without the redundant smoking × cigarettes product, give 90 columns. These are standardised once more so that a single λ acts on a common scale, whereas `modelSelection` receives the unscaled products `Xb`.
+
+```{r design}
+zdf <- d1 %>% select(all_of(f13)) %>% mutate(across(everything(), ~ (.x - mean(.x)) / sd(.x)))
+zdf$Y <- d1$Y
+form <- as.formula(paste("Y ~ (", paste(f13, collapse = " + "), ")^2 - CURSMOKE:CIGPDAY"))
+Xb <- model.matrix(form, zdf)          # unscaled products, used by modelSelection
+X  <- scale(Xb[, -1])                  # standardised columns, used by glmnet
+y  <- d1$Y
+col_sd <- attr(X, "scaled:scale")
+c(n = nrow(X), terms = ncol(X), events = sum(y))
+```
+
+## External knowledge: SCORE2
+
+The sex-specific coefficients below come from the supplementary tables of the SCORE2 paper. They are averaged over the sexes, converted to our per-SD columns and evaluated at our mean age, since SCORE2 centres age at 60, while sex differences and age interactions are mapped onto the matching interaction columns and the sex main effect is derived from the two baseline survivals. HDL cholesterol, absent at exam 1, is ignored. `s_ext` holds the relative strengths $s_j$ that drive the weights $w_j(\gamma) = e^{-\gamma s_j}$, and `build()` repeats the whole construction with every mean and SD taken from a given set of rows, so that cross-validation and sample splitting learn the scaling and the SCORE2 scores from training data only.
+
+```{r score2}
+s2 <- data.frame(
+  var   = c("AGE", "SYSBP", "TOTCHOL", "CURSMOKE", "DIABETES"),
+  unit  = c(5, 20, 38.67, 1, 1),                       # SCORE2 scale: 5 years, 20 mmHg, 1 mmol/L
+  men   = c(0.3742, 0.2777, 0.1458, 0.6012, 0.6457),
+  women = c(0.4648, 0.3131, 0.1002, 0.7744, 0.8096),
+  age_m = c(NA, -0.0255, -0.0281, -0.0755, -0.0983),   # interaction with (age - 60) / 5
+  age_w = c(NA, -0.0277, -0.0226, -0.1088, -0.1272))
+
+sd_raw <- sapply(d1[f13], sd)
+term <- function(a, b) paste(f13[sort(match(c(a, b), f13))], collapse = ":")
+ext <- setNames(rep(0, ncol(X)), colnames(X))
+
+for (i in seq_len(nrow(s2))) {
+  v <- s2$var[i]
+  ext[v] <- (s2$men[i] + s2$women[i]) / 2 / s2$unit[i] * sd_raw[v]
+  ext[term("MALE", v)] <- (s2$men[i] - s2$women[i]) / s2$unit[i] * sd_raw["MALE"] * sd_raw[v] * col_sd[term("MALE", v)]
+  if (v != "AGE") {
+    b_age <- (s2$age_m[i] + s2$age_w[i]) / 2 / (5 * s2$unit[i])
+    ext[term("AGE", v)] <- b_age * sd_raw["AGE"] * sd_raw[v] * col_sd[term("AGE", v)]
+    ext[v] <- ext[v] + b_age * (mean(d1$AGE) - 60) * sd_raw[v]   # main effect at our mean age
+  }
+}
+ext["MALE"] <- log(log(0.9605) / log(0.9776)) * sd_raw["MALE"]   # from the sex-specific baseline survivals
+
+eta_ext <- as.numeric(X %*% ext)
+s_ext <- abs(ext) / max(abs(ext))
+round(ext[ext != 0], 3)
+
+build <- function(ref) {             # design and SCORE2 scores with every scale estimated on the rows in ref only
+  mu <- sapply(d1[ref, f13], mean); sdv <- sapply(d1[ref, f13], sd)
+  z <- as.data.frame(sweep(sweep(as.matrix(d1[f13]), 2, mu), 2, sdv, "/")); z$Y <- d1$Y
+  Xb_r <- model.matrix(form, z)
+  cm <- colMeans(Xb_r[ref, -1]); cs <- apply(Xb_r[ref, -1], 2, sd)
+  X_r <- sweep(sweep(Xb_r[, -1], 2, cm), 2, cs, "/")
+  e <- setNames(rep(0, ncol(X_r)), colnames(X_r))
+  for (i in seq_len(nrow(s2))) {
+    v <- s2$var[i]
+    e[v] <- (s2$men[i] + s2$women[i]) / 2 / s2$unit[i] * sdv[v]
+    e[term("MALE", v)] <- (s2$men[i] - s2$women[i]) / s2$unit[i] * sdv["MALE"] * sdv[v] * cs[term("MALE", v)]
+    if (v != "AGE") {
+      b_age <- (s2$age_m[i] + s2$age_w[i]) / 2 / (5 * s2$unit[i])
+      e[term("AGE", v)] <- b_age * sdv["AGE"] * sdv[v] * cs[term("AGE", v)]
+      e[v] <- e[v] + b_age * (mu["AGE"] - 60) * sdv[v]
+    }
+  }
+  e["MALE"] <- log(log(0.9605) / log(0.9776)) * sdv["MALE"]
+  list(X = X_r, Xb = Xb_r, zdf = z, s = abs(e) / max(abs(e)), eta = as.numeric(X_r %*% e))
+}
+B_all <- build(rep(TRUE, nrow(d1)))                  # built on everyone it reproduces the objects above
+stopifnot(max(abs(B_all$X - X)) < 1e-8, max(abs(B_all$s - s_ext)) < 1e-8, max(abs(B_all$eta - eta_ext)) < 1e-8)
+```
+
+## Model-fitting helpers
+
+`fit_lassos()` tunes the four LASSO variants on the same inner folds. The adaptive LASSO takes its weights from a ridge fit refitted inside every inner training fold, and the SCORE2-weighted LASSO is fitted for every γ on the grid, always on the plain LASSO's λ grid (see the comment in the code), keeping the γ with the lowest inner cross-validated deviance, while the offset LASSO lets the SCORE2 linear predictor enter with a zero penalty factor. `bms()` runs Bayesian model selection with a pMOM prior and a Beta-Binomial(1,1) model prior, and `bma_predict()` averages the predicted probabilities over posterior draws.
+
+```{r helpers}
+strat_folds <- function(y, K) {
+  f <- integer(length(y))
+  for (v in 0:1) f[y == v] <- sample(rep_len(1:K, sum(y == v)))
+  f
+}
+gammas <- c(0, 1, 2, 4, 8)
+
+# Every gamma is fitted on the plain LASSO's lambda grid with glmnet's early stop switched off. With its default
+# path, a large gamma lets a few nearly unpenalised terms enter first, the deviance then stops changing and glmnet
+# ends the path before any other term can enter, so large gammas were never comparable with small ones.
+lambda_grid <- function(fit) exp(seq(log(max(fit$lambda)), log(max(fit$lambda) * 1e-4), length.out = 100))
+weighted_cv <- function(X, y, foldid, s, lam, grid = gammas) {
+  glmnet.control(fdev = 0); on.exit(glmnet.control(factory = TRUE))
+  fits <- lapply(grid, function(g) cv.glmnet(X, y, family = "binomial", foldid = foldid, standardize = FALSE,
+                                             penalty.factor = exp(-g * s), lambda = lam))
+  best <- which.min(sapply(fits, function(f) min(f$cvm)))
+  list(fit = fits[[best]], gamma = grid[best])
+}
+
+adaptive_cv <- function(X, y, foldid) {             # ridge weights refitted inside every inner training fold
+  ridge_w <- function(Xs, ys, fid) {
+    r <- cv.glmnet(Xs, ys, family = "binomial", foldid = match(fid, sort(unique(fid))), standardize = FALSE, alpha = 0)
+    1 / abs(as.numeric(coef(r, s = "lambda.min"))[-1])
+  }
+  path <- function(Xs, ys, w, lam = NULL) {
+    glmnet.control(fdev = 0); on.exit(glmnet.control(factory = TRUE))
+    glmnet(Xs, ys, family = "binomial", standardize = FALSE, penalty.factor = w, lambda = lam)
+  }
+  fit <- path(X, y, ridge_w(X, y, foldid)); lam <- fit$lambda
+  dev <- sapply(sort(unique(foldid)), function(f) {
+    tr <- foldid != f
+    p <- predict(path(X[tr, ], y[tr], ridge_w(X[tr, ], y[tr], foldid[tr]), lam), X[!tr, , drop = FALSE], type = "response")
+    colMeans(-2 * (y[!tr] * log(p) + (1 - y[!tr]) * log(1 - p)))
+  })
+  cvm <- rowMeans(dev); i <- which.min(cvm)
+  structure(list(lambda = lam, cvm = cvm, cvsd = apply(dev, 1, sd) / sqrt(ncol(dev)), nzero = fit$df, glmnet.fit = fit,
+                 lambda.min = lam[i], lambda.1se = lam[i], name = "Binomial Deviance"), class = "cv.glmnet")
+}
+
+fit_lassos <- function(X, y, eta, foldid, s) {
+  cvfit <- function(X, pf = rep(1, ncol(X)), alpha = 1)
+    cv.glmnet(X, y, family = "binomial", foldid = foldid, standardize = FALSE, penalty.factor = pf, alpha = alpha)
+  las <- cvfit(X)
+  ada <- adaptive_cv(X, y, foldid)
+  w <- weighted_cv(X, y, foldid, s, lambda_grid(las))
+  off <- cvfit(cbind(SCORE2 = eta, X), pf = c(0, rep(1, ncol(X))))
+  list(LASSO = las, Adaptive = ada, Weighted = w$fit, Offset = off, gamma = w$gamma)
+}
+
+selected <- function(fit, offset = FALSE) {
+  b <- as.numeric(coef(fit, s = "lambda.min"))[-1]
+  if (offset) b <- b[-1]
+  colnames(X)[b != 0]
+}
+
+bms <- function(data, niter = 5000)
+  modelSelection(form, data = data, family = "binomial", priorCoef = momprior(taustd = 1),
+                 priorModel = modelbbprior(1, 1), includevars = 1, initpar = "auto",
+                 niter = niter, verbose = FALSE)
+bma_predict <- function(ms, Xnew)
+  colMeans(plogis(suppressWarnings(rnlp(msfit = ms, niter = 5000))[, colnames(Xnew)] %*% t(Xnew)))
+
+f_classic <- Y ~ AGE + MALE + TOTCHOL + SYSBP + BPMEDS + CURSMOKE + DIABETES
+f_gam <- Y ~ s(AGE) + s(SYSBP) + s(TOTCHOL) + s(BMI) + s(GLUCOSE) + MALE + DIABP + DIABETES +
+  CURSMOKE + CIGPDAY + HEARTRTE + BPMEDS + educ
+```
+
+## Nested cross-validation
+
+The outer loop uses ten stratified folds. Within each training set the design and the SCORE2 scores are rebuilt from the training rows alone, the inner folds tune λ, the ridge weights and γ, and BMS is refitted, so that no held-out participant influences any choice, not even through the standardisation.
+
+```{r nested-cv}
+set.seed(2026)
+outer <- strat_folds(y, 10)
+inner <- lapply(1:10, function(k) strat_folds(y[outer != k], 10))
+methods <- c("SCORE2 (recalibrated)", "Classic 7 factors", "LASSO", "Adaptive LASSO",
+             "SCORE2-weighted LASSO", "SCORE2-offset LASSO", "BMA", "GAM")
+P <- matrix(NA, length(y), length(methods), dimnames = list(NULL, methods))
+sel_cv <- list(); pip_cv <- NULL; gamma_cv <- numeric(10)
+
+for (k in 1:10) {
+  tr <- outer != k; te <- !tr
+  B <- build(tr)                                       # scaling and SCORE2 scores from the training rows only
+  s2fit <- glm(y[tr] ~ B$eta[tr], family = binomial)
+  P[te, 1] <- plogis(cbind(1, B$eta[te]) %*% coef(s2fit))
+  P[te, 2] <- predict(glm(f_classic, binomial, d1[tr, ]), d1[te, ], type = "response")
+  fits <- fit_lassos(B$X[tr, ], y[tr], B$eta[tr], inner[[k]], B$s)
+  P[te, 3] <- predict(fits$LASSO, B$X[te, ], s = "lambda.min", type = "response")
+  P[te, 4] <- predict(fits$Adaptive, B$X[te, ], s = "lambda.min", type = "response")
+  P[te, 5] <- predict(fits$Weighted, B$X[te, ], s = "lambda.min", type = "response")
+  P[te, 6] <- predict(fits$Offset, cbind(B$eta[te], B$X[te, ]), s = "lambda.min", type = "response")
+  set.seed(k)
+  ms <- bms(B$zdf[tr, ])
+  P[te, 7] <- bma_predict(ms, B$Xb[te, ])
+  P[te, 8] <- predict(gam(f_gam, family = binomial, data = d1[tr, ], method = "REML"), d1[te, ], type = "response")
+  sel_cv[[k]] <- list(LASSO = selected(fits$LASSO), `Adaptive LASSO` = selected(fits$Adaptive),
+                      `SCORE2-weighted LASSO` = selected(fits$Weighted), `SCORE2-offset LASSO` = selected(fits$Offset, TRUE),
+                      BMS = colnames(X)[ms$margpp[colnames(X)] > 0.5])
+  pip_cv <- rbind(pip_cv, ms$margpp[colnames(X)])
+  gamma_cv[k] <- fits$gamma
+}
+table(gamma_cv)
+```
+
+Performance is computed on the pooled held-out predictions: the AUC by its rank formula, the log-loss as the mean negative log-likelihood, the Brier score and the calibration slope. The log-loss difference with the LASSO comes with a paired standard error.
+
+```{r performance}
+auc <- function(y, p) { r <- rank(p); n1 <- sum(y); (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * sum(1 - y)) }
+logloss <- function(y, p) -(y * log(p) + (1 - y) * log(1 - p))
+
+perf <- t(apply(P, 2, function(p) {
+  d <- logloss(y, p) - logloss(y, P[, "LASSO"])
+  c(AUC = auc(y, p), `Log-loss` = mean(logloss(y, p)), Brier = mean((y - p)^2),
+    `Cal. slope` = unname(coef(glm(y ~ qlogis(p), family = binomial))[2]),
+    `vs LASSO` = mean(d), SE = sd(d) / sqrt(length(y)))
+}))
+size <- sapply(c("LASSO", "Adaptive LASSO", "SCORE2-weighted LASSO", "SCORE2-offset LASSO", "BMS"),
+               function(m) mean(sapply(sel_cv, function(s) length(s[[m]]))))
+kable(perf, digits = 4)
+round(size, 1)
+```
+
+Selection frequencies across the outer folds (Figure 4 of the report), with the terms informed by SCORE2 in bold:
+
+```{r stability, fig.height = 2.8, fig.width = 8}
+sel_freq <- sapply(names(sel_cv[[1]]), function(m) table(factor(unlist(lapply(sel_cv, `[[`, m)), levels = colnames(X))) / 10)
+keep <- rownames(sel_freq)[apply(sel_freq, 1, max) >= 0.6]
+keep <- keep[order(-rowMeans(sel_freq[keep, , drop = FALSE]))]      # most often selected on the left
+stab <- as.data.frame(as.table(sel_freq[keep, , drop = FALSE])) %>%
+  setNames(c("term", "method", "freq")) %>%
+  mutate(term = factor(term, levels = keep), method = factor(method, levels = rev(colnames(sel_freq))))
+
+p_stab <- ggplot(stab, aes(term, method, fill = freq)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = ifelse(freq > 0, sprintf("%.1f", freq), "")), size = 2.3) +
+  scale_fill_gradient(low = "white", high = "#00859B", limits = c(0, 1)) +
+  labs(x = NULL, y = NULL, fill = "Selected in\nouter folds") +
+  theme(axis.text.x = element_text(angle = 55, hjust = 1, size = 7.5,
+                                   face = ifelse(keep %in% names(ext)[ext != 0], "bold", "plain")),
+        axis.text.y = element_text(size = 8), panel.grid = element_blank(),
+        legend.title = element_text(size = 8), legend.text = element_text(size = 7))
+p_stab
+save_fig(p_stab, "fig_stability", 7.2, 2.6)
+```
+
+All methods reach an AUC between `r sprintf("%.3f", min(perf[, "AUC"]))` and `r sprintf("%.3f", max(perf[, "AUC"]))`. Cross-validation chooses γ = `r names(which.max(table(gamma_cv)))` in `r max(table(gamma_cv))` of 10 outer folds, and the weighted LASSO keeps `r round(size["SCORE2-weighted LASSO"], 1)` terms on average against `r round(size["LASSO"], 1)` for the plain LASSO.
+
+## Two placebos for the SCORE2 weights
+
+The weighting is repeated with two placebo scores, γ again being chosen inside each outer training set. The first assigns the SCORE2 scores to random terms, an uninformative source that should lead back to γ = 0. The second sets $s_j = 1$ for every main effect and $s_j = 0$ for every interaction, which asks whether the gain comes from the values of SCORE2 or simply from penalising main effects less than interactions. Twenty further permutations, with γ tuned on the full data, check that the first result is typical.
+
+```{r placebo}
+s_main <- setNames(as.numeric(colnames(X) %in% f13), colnames(X))   # every main effect, no SCORE2 values
+set.seed(7); perm <- sample.int(ncol(X))                           # one fixed random reassignment of the SCORE2 scores
+placebo_cv <- function(score) {                                       # score() gives the placebo scores for a fold's design
+  p <- numeric(length(y)); terms <- g_k <- numeric(10)
+  for (k in 1:10) {
+    tr <- outer != k; te <- !tr; B <- build(tr); s <- score(B)
+    las <- cv.glmnet(B$X[tr, ], y[tr], family = "binomial", foldid = inner[[k]], standardize = FALSE)
+    w <- weighted_cv(B$X[tr, ], y[tr], inner[[k]], s, lambda_grid(las))
+    p[te] <- predict(w$fit, B$X[te, ], s = "lambda.min", type = "response")
+    terms[k] <- sum(as.numeric(coef(w$fit, s = "lambda.min"))[-1] != 0)
+    g_k[k] <- w$gamma
+  }
+  d <- logloss(y, p) - logloss(y, P[, "LASSO"])
+  list(p = p, gamma = g_k,
+       perf = c(AUC = auc(y, p), Brier = mean((y - p)^2),
+                `Cal. slope` = unname(coef(glm(y ~ qlogis(p), family = binomial))[2]),
+                terms = mean(terms), `vs LASSO` = mean(d), SE = sd(d) / sqrt(length(y))))
+}
+placebo <- lapply(list(main_effects = function(B) s_main, permuted = function(B) setNames(B$s[perm], colnames(X))), placebo_cv)
+round(sapply(placebo, `[[`, "perf"), 4)
+sapply(placebo, `[[`, "gamma")
+d_w <- logloss(y, P[, "SCORE2-weighted LASSO"]) - logloss(y, placebo$main_effects$p)
+c(mean = mean(d_w), SE = sd(d_w) / sqrt(length(y)))                 # SCORE2-weighted minus main-effects placebo
+
+set.seed(1); ff <- strat_folds(y, 10)                                # 20 further permutations, gamma tuned on the full data
+las_ff <- cv.glmnet(X, y, family = "binomial", foldid = ff, standardize = FALSE)
+gamma_perm <- sapply(1:20, function(r) {
+  set.seed(100 + r); s <- setNames(sample(s_ext), colnames(X))
+  weighted_cv(X, y, ff, s, lambda_grid(las_ff))$gamma
+})
+table(gamma_perm)
+```
+
+Random scores send γ back to 0 in most folds, as an uninformative source should, whereas the main-effects placebo never chooses γ = 0 and predicts at least as well as the SCORE2-weighted LASSO with a few more terms. Most of the gain therefore comes from ranking main effects above interactions, and the values of SCORE2 mainly make the selection sparser.
+
+## Robustness of the tuning
+
+Since the weighted LASSO picks the top of the γ grid, the grid is widened to γ = 16, with everything else as above.
+
+```{r robustness}
+build <- function(ref) {                                     # design and SCORE2 scores from the rows in ref only
+  mu <- sapply(d1[ref, f13], mean); sdv <- sapply(d1[ref, f13], sd)
+  z <- as.data.frame(sweep(sweep(as.matrix(d1[f13]), 2, mu), 2, sdv, "/")); z$Y <- d1$Y
+  Xr <- model.matrix(form, z)[, -1]; cm <- colMeans(Xr[ref, ]); cs <- apply(Xr[ref, ], 2, sd)
+  Xr <- sweep(sweep(Xr, 2, cm), 2, cs, "/")
+  e <- setNames(rep(0, ncol(Xr)), colnames(Xr))
+  for (i in seq_len(nrow(s2))) {
+    v <- s2$var[i]
+    e[v] <- (s2$men[i] + s2$women[i]) / 2 / s2$unit[i] * sdv[v]
+    e[term("MALE", v)] <- (s2$men[i] - s2$women[i]) / s2$unit[i] * sdv["MALE"] * sdv[v] * cs[term("MALE", v)]
+    if (v != "AGE") {
+      b_age <- (s2$age_m[i] + s2$age_w[i]) / 2 / (5 * s2$unit[i])
+      e[term("AGE", v)] <- b_age * sdv["AGE"] * sdv[v] * cs[term("AGE", v)]
+      e[v] <- e[v] + b_age * (mu["AGE"] - 60) * sdv[v]
+    }
+  }
+  e["MALE"] <- log(log(0.9605) / log(0.9776)) * sdv["MALE"]
+  list(X = Xr, s = abs(e) / max(abs(e)))
+}
+stopifnot(max(abs(build(rep(TRUE, nrow(d1)))$X - X)) < 1e-8)   # identical to the design above when built on everyone
+
+robust <- function(grid) {
+  p <- p0 <- numeric(length(y)); g_k <- terms <- numeric(10)
+  for (k in 1:10) {
+    tr <- outer != k; te <- !tr; B <- build(tr)
+    las <- cv.glmnet(B$X[tr, ], y[tr], family = "binomial", foldid = inner[[k]], standardize = FALSE)
+    w <- weighted_cv(B$X[tr, ], y[tr], inner[[k]], B$s, lambda_grid(las), grid)
+    p0[te] <- predict(las, B$X[te, ], s = "lambda.min", type = "response")
+    p[te] <- predict(w$fit, B$X[te, ], s = "lambda.min", type = "response")
+    g_k[k] <- w$gamma; terms[k] <- sum(as.numeric(coef(w$fit, s = "lambda.min"))[-1] != 0)
+  }
+  d <- logloss(y, p) - logloss(y, p0)
+  list(gamma = g_k, perf = c(AUC = auc(y, p), `AUC LASSO` = auc(y, p0), terms = mean(terms),
+                             `vs LASSO` = mean(d), SE = sd(d) / sqrt(length(y))))
+}
+rob <- list(wide_grid = robust(c(gammas, 16)))
+sapply(rob, `[[`, "gamma")
+round(sapply(rob, `[[`, "perf"), 4)
+```
+
+Widening the grid moves γ to its new top, 16, with similar accuracy, so the data favour leaving the strongest SCORE2 terms almost unpenalised.
+
+## Inference after selection
+
+The full-data fits below provide the selections to be assessed, the offset coefficients (the `SCORE2` entry is the slope κ, the others are deviations from SCORE2) and the full-data BMS posterior.
+
+```{r full-fit}
+set.seed(1)
+full <- fit_lassos(X, y, eta_ext, strat_folds(y, 10), s_ext)
+pf_w <- exp(-full$gamma * s_ext)
+list(gamma = full$gamma, LASSO = selected(full$LASSO), weighted = selected(full$Weighted),
+     offset_deviations = selected(full$Offset, TRUE))
+b_off <- as.matrix(coef(full$Offset, s = "lambda.min"))[, 1]
+round(b_off[b_off != 0], 3)                           # SCORE2 = calibration slope kappa, the rest are deviations
+
+ms_full <- bms(zdf, niter = 10000)
+cf_bms <- coef(ms_full)
+```
+
+`post_selection()` returns four sets of intervals for a given selection. Selective inference exploits the fact that a weighted LASSO is a plain LASSO on the columns $x_j / w_j$, and two implementation details matter here: `glmnet` rescales the penalty factors to sum to the number of columns, so ours are rescaled in the same way before dividing, and `fixedLassoInf()` expects λ on the scale of the summed log-likelihood, hence λn. Estimates and limits are then divided back by the weights. Because these intervals condition on λ and γ as if both had been fixed in advance, although they were tuned on the same outcomes, they are best read as a comparison of the two selections rather than as exact coverage statements. Sample splitting is the fully valid alternative: the scaling, the SCORE2 scores, λ and γ are all learnt on one stratified half, where the terms are selected, and every selected term is then refitted on the other half, which plays no part before that. The BMA intervals, finally, come from the full-data posterior, rescaled to standardised columns.
+
+```{r inference}
+post_selection <- function(pf, cvfit, weighted = FALSE) {
+  pfs <- pf * ncol(X) / sum(pf)                       # glmnet rescales penalty factors to sum to p
+  Xt <- sweep(X, 2, pfs, "/")
+  g <- glmnet(Xt, y, family = "binomial", standardize = FALSE, lambda = cvfit$lambda, thresh = 1e-12)
+  si <- fixedLassoInf(Xt, y, as.numeric(coef(g, s = cvfit$lambda.min)), cvfit$lambda.min * nrow(X),
+                      family = "binomial", alpha = 0.05)
+  v <- si$vars; S <- colnames(X)[v]
+  naive <- glm(y ~ X[, S], family = binomial)
+  set.seed(4); half <- strat_folds(y, 2); f1 <- strat_folds(y[half == 1], 10)   # one fixed split for both selections
+  h1 <- half == 1; B1 <- build(h1)                                 # scaling and SCORE2 scores from half 1 only
+  las1 <- cv.glmnet(B1$X[h1, ], y[h1], family = "binomial", standardize = FALSE, foldid = f1)
+  cv_a <- if (weighted) weighted_cv(B1$X[h1, ], y[h1], f1, B1$s, lambda_grid(las1))$fit else las1   # tuned on half 1
+  SA <- selected(cv_a)
+  split_fit <- glm(y[!h1] ~ B1$X[!h1, SA], family = binomial)       # every first-half term, refitted on half 2
+  ci <- function(f) cbind(coef(f), confint.default(f))[-1, , drop = FALSE]
+  bma <- cf_bms[S, 1:3] * col_sd[S]
+  bind_rows(
+    data.frame(term = S, method = "Naive refit", setNames(as.data.frame(ci(naive)), c("est", "lo", "hi"))),
+    data.frame(term = SA, method = "Sample splitting", setNames(as.data.frame(ci(split_fit)), c("est", "lo", "hi"))),
+    data.frame(term = S, method = "Selective inference", est = si$coef0 / pfs[v], lo = si$ci[, 1] / pfs[v], hi = si$ci[, 2] / pfs[v]),
+    data.frame(term = S, method = "BMA (95% credible)", est = bma[, 1], lo = bma[, 2], hi = bma[, 3])) %>%
+    mutate(method = factor(method, levels = c("Naive refit", "Sample splitting", "Selective inference", "BMA (95% credible)")),
+           in_full = term %in% S, term = factor(term, levels = rev(union(S, SA))), excludes_zero = lo > 0 | hi < 0)
+}
+
+inf_lasso <- post_selection(rep(1, ncol(X)), full$LASSO)
+inf_w <- post_selection(pf_w, full$Weighted, weighted = TRUE)
+
+inf_summary <- bind_rows(LASSO = inf_lasso, `SCORE2-weighted LASSO` = inf_w, .id = "selection") %>%
+  group_by(selection, method) %>%
+  summarise(terms = n(), excluding_zero = sum(excludes_zero),
+            median_width = median(pmin(hi, 10) - pmax(lo, -10)), .groups = "drop")
+kable(inf_summary, digits = 2)
+```
+
+```{r inference-plot, fig.height = 3.6, fig.width = 5}
+p_inf <- ggplot(droplevels(filter(inf_w, in_full)), aes(est, term, colour = method)) +   # terms of the full-data selection
+  geom_vline(xintercept = 0, linetype = 2, colour = "grey50") +
+  geom_pointrange(aes(xmin = pmax(lo, -1), xmax = pmin(hi, 1.2)), position = position_dodge(width = 0.7), size = 0.25) +
+  scale_colour_manual(values = c("grey40", "#E07A5F", "#00859B", "#3D405B")) +
+  coord_cartesian(xlim = c(-1, 1.2)) +
+  labs(x = "Log-odds ratio per SD (truncated to the plotted range)", y = NULL, colour = NULL) +
+  guides(colour = guide_legend(nrow = 2)) +
+  theme(legend.position = "bottom", legend.margin = margin(0, 0, 0, 0), legend.box.spacing = unit(2, "pt"),
+        legend.key.height = unit(9, "pt"), legend.text = element_text(size = 8))
+p_inf
+save_fig(p_inf, "fig_inference", 4.6, 3.2)
+```
+
+Conditioning on the `r length(selected(full$LASSO))`-term LASSO selection leaves wide intervals, and conditioning on the `r length(selected(full$Weighted))` terms of the weighted LASSO does not narrow them (Table 2 and Figure 5 of the report). The clean sample split, whose rows count every term selected on the first half, separates the two selections more clearly.
+
+## Pre-specified hypotheses from SCORE2
+
+The four age interactions implied by SCORE2 are added to the thirteen main effects. Because they were fixed before looking at the data, the Wald intervals and the likelihood-ratio test need no correction for selection, and Holm's method adjusts the four p-values for multiplicity.
+
+```{r prespecified}
+pre <- c("AGE:SYSBP", "AGE:TOTCHOL", "AGE:CURSMOKE", "AGE:DIABETES")
+m_main <- glm(y ~ X[, f13], family = binomial)
+m_pre  <- glm(y ~ X[, c(f13, pre)], family = binomial)
+est <- summary(m_pre)$coefficients[paste0("X[, c(f13, pre)]", pre), ]
+pre_tab <- data.frame(term = pre, SCORE2 = ext[pre], estimate = est[, 1],
+                      lo = est[, 1] - 1.96 * est[, 2], hi = est[, 1] + 1.96 * est[, 2], p = est[, 4],
+                      p_holm = p.adjust(est[, 4], "holm"),                              # four pre-specified tests
+                      p_vs_SCORE2 = 2 * pnorm(-abs((est[, 1] - ext[pre]) / est[, 2])))   # Framingham against SCORE2
+kable(pre_tab, digits = 3, row.names = FALSE)
+anova(m_main, m_pre, test = "LRT")
+```
+
+Only the attenuation of the cholesterol effect with age reaches nominal significance, borderline after Holm's correction, while the blood-pressure interaction is positive but compatible with the small negative value of SCORE2.
+
+## Linearity check with a GAM
+
+Smooth terms for the five continuous factors, compared with the linear model by a likelihood-ratio test; the partial effects form Figure A1 of the report.
+
+```{r gam, fig.height = 2.6, fig.width = 8}
+gm <- gam(f_gam, family = binomial, data = d1, method = "REML")
+summary(gm)$s.table
+g_lin <- gam(reformulate(f13, "Y"), family = binomial, data = d1)
+anova(g_lin, gm, test = "Chisq")
+
+sm <- bind_rows(lapply(c("AGE", "SYSBP", "TOTCHOL", "BMI", "GLUCOSE"), function(v) {
+  nd <- d1[rep(1, 200), ]
+  nd[[v]] <- seq(quantile(d1[[v]], 0.01), quantile(d1[[v]], 0.99), length.out = 200)
+  pr <- predict(gm, nd, type = "terms", se.fit = TRUE)
+  j <- paste0("s(", v, ")")
+  data.frame(var = v, x = nd[[v]], fit = pr$fit[, j], se = pr$se.fit[, j])
+}))
+p_gam <- ggplot(sm, aes(x, fit)) +
+  geom_ribbon(aes(ymin = fit - 2 * se, ymax = fit + 2 * se), fill = "grey80") +
+  geom_line() +
+  facet_wrap(~ var, scales = "free_x", nrow = 1) +
+  labs(x = NULL, y = "Partial effect (log-odds)")
+p_gam
+save_fig(p_gam, "fig_gam", 8, 2.2)
+```
+
+# Part 2: Do latent risk profiles last?
+
+## Gaussian mixture on adjusted factors
+
+The six continuous factors are log-transformed, regressed on age and sex, and replaced by their standardised residuals. `Mclust()` then searches one to eight components over all covariance structures by BIC, and the profiles are relabelled by size.
+
+```{r gmm}
+gm_vars <- c("SYSBP", "DIABP", "TOTCHOL", "BMI", "GLUCOSE", "HEARTRTE")
+logv <- function(d) mutate(d, across(all_of(gm_vars), log))
+d2 <- logv(d1)
+adj <- lapply(setNames(gm_vars, gm_vars), function(v) lm(reformulate(c("AGE", "MALE"), v), data = d2))
+resid_z <- function(d) sapply(gm_vars, function(v) (d[[v]] - predict(adj[[v]], d)) / sigma(adj[[v]]))
+R1 <- resid_z(d2)
+
+set.seed(3)
+gmm <- Mclust(R1, G = 1:8, verbose = FALSE)
+summary(gmm)
+K <- gmm$G
+ord <- order(gmm$parameters$pro, decreasing = TRUE)      # label profiles by size, largest first
+relabel <- function(cl) match(cl, ord)
+d1$profile <- factor(relabel(gmm$classification))
+post <- gmm$z[, ord]
+c(mean_max_posterior = mean(apply(post, 1, max)))
+```
+
+BIC of every covariance structure and the profile means in SD units (Figure 6 of the report):
+
+```{r gmm-plots, fig.height = 3.2}
+bic <- as.data.frame(unclass(gmm$BIC)) %>%
+  mutate(G = as.integer(rownames(.))) %>%
+  pivot_longer(-G, names_to = "model", values_to = "BIC") %>%
+  filter(!is.na(BIC))
+p_bic <- ggplot(bic, aes(G, BIC, group = model, colour = model == gmm$modelName)) +
+  geom_line(alpha = 0.7) + geom_point(size = 0.8) +
+  scale_colour_manual(values = c("grey70", "#00859B"), guide = "none") +
+  labs(x = "Number of components", y = "BIC", title = paste("Selected:", gmm$modelName, "with", K, "components"))
+
+prof_names <- c("1 Typical", "2 Raised pressure", "3 Hyperglycaemic")   # named after inspecting the profile means
+labels6 <- c(SYSBP = "SBP", DIABP = "DBP", TOTCHOL = "Chol.", BMI = "BMI", GLUCOSE = "Glucose", HEARTRTE = "Heart rate")
+prof <- as.data.frame(t(gmm$parameters$mean[, ord])) %>%
+  mutate(profile = factor(1:K), share = as.numeric(table(d1$profile)) / nrow(d1)) %>%
+  pivot_longer(all_of(gm_vars), names_to = "variable", values_to = "mean")
+p_prof <- ggplot(prof, aes(factor(labels6[variable], levels = labels6),
+                           paste0(prof_names[profile], " (", round(100 * share), "%)"), fill = mean)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.1f", mean)), size = 2.7) +
+  scale_fill_gradient2(low = "#3D405B", mid = "white", high = "#E07A5F", limits = c(-1, 1), oob = scales::squish) +
+  labs(x = NULL, y = NULL, fill = "Mean\n(SD units)") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+p_bic
+p_prof
+save_fig(p_bic, "fig_bic", 4, 3)
+save_fig(p_prof, "fig_profiles", 4.6, 3)
+```
+
+Raw characteristics and ten-year risk by most probable profile:
+
+```{r profile-table}
+prof_tab <- d1 %>%
+  group_by(profile) %>%
+  summarise(n = n(), age = mean(AGE), men = mean(MALE), smokers = mean(CURSMOKE),
+            diabetes = mean(DIABETES), bp_meds = mean(BPMEDS), sbp = mean(SYSBP),
+            chol = mean(TOTCHOL), bmi = mean(BMI), glucose = mean(GLUCOSE),
+            heart_rate = mean(HEARTRTE), events = sum(Y), cvd10 = mean(Y))
+kable(prof_tab, digits = 2)
+```
+
+## Do profiles carry information beyond the risk factors?
+
+The odds ratios, crude and then adjusted for age and sex or for all thirteen factors, rely on hard assignments, whereas the likelihood-ratio test adds the posterior probabilities of profiles 2 and 3 to the thirteen main effects, so that uncertain assignments are not treated as certain.
+
+```{r profile-value}
+Z <- post[, -1, drop = FALSE]; colnames(Z) <- paste0("p", 2:K)
+m0 <- glm(reformulate(f13, "Y"), family = binomial, data = d1)
+m1 <- glm(reformulate(c(f13, colnames(Z)), "Y"), family = binomial, data = cbind(d1, Z))
+or_ci <- function(f) {
+  b <- coef(f)[paste0("profile", 2:K)]; se <- sqrt(diag(vcov(f)))[paste0("profile", 2:K)]
+  sprintf("%.2f (%.2f-%.2f)", exp(b), exp(b - 1.96 * se), exp(b + 1.96 * se))
+}
+or_tab <- data.frame(profile = paste("Profile", 2:K),
+                     crude = or_ci(glm(Y ~ profile, binomial, d1)),
+                     age_sex = or_ci(glm(Y ~ profile + AGE + MALE, binomial, d1)),
+                     all_13_factors = or_ci(glm(reformulate(c("profile", f13), "Y"), binomial, d1)))
+kable(or_tab)
+anova(m0, m1, test = "LRT")
+```
+
+Out of sample, the age and sex adjustment and the mixture, including the number of components and the covariance structure chosen by BIC, are refitted on each outer training set, and the test participants receive their posterior probabilities from `predict()`.
+
+```{r profile-cv}
+ll0 <- ll1 <- numeric(length(y)); mix_cv <- character(10)
+for (k in 1:10) {
+  tr <- outer != k; te <- !tr
+  adj_k <- lapply(setNames(gm_vars, gm_vars), function(v) lm(reformulate(c("AGE", "MALE"), v), data = d2[tr, ]))
+  rz <- function(d) sapply(gm_vars, function(v) (d[[v]] - predict(adj_k[[v]], d)) / sigma(adj_k[[v]]))
+  g_k <- Mclust(rz(d2[tr, ]), G = 1:8, verbose = FALSE)            # K and covariance structure chosen inside the fold
+  mix_cv[k] <- paste(g_k$modelName, g_k$G)
+  zz <- rbind(g_k$z, predict(g_k, rz(d2[te, ]))$z)[, -1, drop = FALSE]
+  colnames(zz) <- paste0("q", seq_len(ncol(zz)) + 1)
+  dd <- cbind(rbind(d1[tr, ], d1[te, ]), zz)
+  ntr <- sum(tr); idx_te <- (ntr + 1):nrow(dd)
+  f0 <- glm(reformulate(f13, "Y"), binomial, dd[1:ntr, ])
+  f1 <- glm(reformulate(c(f13, colnames(zz)), "Y"), binomial, dd[1:ntr, ])
+  ll0[te] <- logloss(y[te], predict(f0, dd[idx_te, ], type = "response"))
+  ll1[te] <- logloss(y[te], predict(f1, dd[idx_te, ], type = "response"))
+}
+table(mix_cv)
+c(delta_logloss = mean(ll1 - ll0), se = sd(ll1 - ll0) / sqrt(length(y)))
+```
+
+The raised-pressure profile keeps an odds ratio of about 1.5 after full adjustment and the likelihood-ratio test is significant, yet the out-of-sample gain in log-loss is within one standard error of zero.
+
+## Are profiles stable within a person?
+
+The exam-1 adjustment and mixture are applied to the same participants at exams 2 and 3. Cohen's κ is computed from each cross-tabulation and its margins; the last lines give the profile shares at exams 1 and 3 among those seen at both, and how many members of each exam-1 profile have a complete profile at exam 3, since agreement can only be measured on them.
+
+```{r stability-exams}
+long <- fr %>%
+  filter(RANDID %in% d1$RANDID) %>%
+  logv() %>%
+  filter(if_all(all_of(gm_vars), ~ !is.na(.x)))
+RL <- resid_z(long)
+long$profile <- relabel(predict(gmm, RL)$classification)
+
+wide <- long %>% select(RANDID, PERIOD, profile) %>%
+  pivot_wider(names_from = PERIOD, values_from = profile, names_prefix = "exam")
+kappa <- function(a, b) {
+  ok <- !is.na(a) & !is.na(b); a <- factor(a[ok], 1:K); b <- factor(b[ok], 1:K)
+  tab <- table(a, b) / sum(ok); po <- sum(diag(tab)); pe <- sum(rowSums(tab) * colSums(tab))
+  (po - pe) / (1 - pe)
+}
+c(n_exam3 = sum(!is.na(wide$exam3)), same_profile = mean(wide$exam1 == wide$exam3, na.rm = TRUE),
+  kappa_1_2 = kappa(wide$exam1, wide$exam2), kappa_1_3 = kappa(wide$exam1, wide$exam3))
+trans <- as.data.frame(prop.table(table(exam1 = wide$exam1, exam3 = wide$exam3), 1))
+both <- !is.na(wide$exam1) & !is.na(wide$exam3)          # profile shares among those seen at exams 1 and 3
+rbind(exam1 = prop.table(table(factor(wide$exam1[both], 1:K))), exam3 = prop.table(table(factor(wide$exam3[both], 1:K))))
+rbind(at_exam1 = table(factor(wide$exam1, 1:K)), seen_at_exam3 = table(factor(wide$exam1[both], 1:K)))   # who is observed again
+```
+
+Random-intercept models with exam fixed effects split each adjusted factor into between-person and within-person variance; the ICC is the between-person share.
+
+```{r icc}
+lz <- bind_cols(long %>% select(RANDID, PERIOD), as.data.frame(RL))
+icc <- sapply(gm_vars, function(v) {
+  m <- lmer(reformulate(c("factor(PERIOD)", "(1 | RANDID)"), v), data = lz)
+  vc <- as.data.frame(VarCorr(m))$vcov
+  vc[1] / sum(vc)
+})
+round(icc, 2)
+```
+
+Transitions between exams 1 and 3 and the intra-class correlations (Figure 7 of the report):
+
+```{r stability-plots, fig.height = 3}
+p_trans <- ggplot(trans, aes(exam3, exam1, fill = Freq)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", Freq)), size = 2.7) +
+  scale_fill_gradient(low = "white", high = "#00859B", limits = c(0, 1)) +
+  labs(x = "Profile at exam 3", y = "Profile at exam 1", fill = "Share")
+p_icc <- ggplot(data.frame(factor = labels6[names(icc)], icc = icc), aes(reorder(factor, icc), icc)) +
+  geom_col(fill = "#00859B") +
+  geom_text(aes(label = sprintf("%.2f", icc)), hjust = -0.15, size = 3) +
+  coord_flip(ylim = c(0, 1)) +
+  labs(x = NULL, y = "Intra-class correlation")
+p_trans
+p_icc
+save_fig(p_trans, "fig_transitions", 3.6, 3)
+save_fig(p_icc, "fig_icc", 3.4, 3)
+```
+
+Profiles recur only modestly among those seen again (κ ≈ 0.25 between exams 1 and 3). Glucose, which defines the hyperglycaemic profile, has the lowest intra-class correlation, while systolic pressure and heart rate, which mark the raised-pressure profile, are intermediate at best. This suggests, without proving it, that transient variation drives much of the movement.
+
+# Saving results
+
+Everything the interactive summary needs is stored in `results/results.rds`.
+
+```{r save, cache = FALSE}
+saveRDS(list(perf = perf, size = size, robustness = rob, mixture_cv = mix_cv, placebo = lapply(placebo, function(z) z[c("perf", "gamma")]), gamma_perm = gamma_perm, freq = sel_freq, gamma_cv = gamma_cv, ext = ext,
+             full_sets = list(lasso = selected(full$LASSO), weighted = selected(full$Weighted), offset = selected(full$Offset, TRUE), gamma = full$gamma),
+             inf_lasso = inf_lasso, inf_w = inf_w, inf_summary = inf_summary, pre_tab = pre_tab, pip = cf_bms[colnames(X), "margpp"],
+             gam_s = summary(gm)$s.table, sm = sm, bic = bic, prof = prof, prof_tab = prof_tab,
+             or_tab = or_tab, lrt = anova(m0, m1, test = "LRT"), cv_profile = c(mean(ll1 - ll0), sd(ll1 - ll0) / sqrt(length(y))),
+             trans = trans, icc = icc, kappas = c(kappa(wide$exam1, wide$exam2), kappa(wide$exam1, wide$exam3)),
+             gmm_model = c(gmm$modelName, K), prof_names = prof_names, offset_coef = b_off[b_off != 0], R1 = R1, profile = d1$profile, Y = y, cohort = d1),
+        "results/results.rds")
+sessionInfo()
+```

@@ -1,0 +1,382 @@
+---
+title: "What a Published Risk Score Can Teach the LASSO"
+subtitle: "Interactive summary of the Framingham project · Julian Gatt and Roger Casas · Statistical Modelling and Inference"
+format:
+  html:
+    embed-resources: true
+    page-layout: full
+    theme: flatly
+    toc: false
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(tidyverse)
+library(plotly)
+library(DT)
+library(gt)
+res <- readRDS("../03_notebook/results/results.rds")
+teal <- "#00859B"; coral <- "#E07A5F"; navy <- "#3D405B"
+d <- res$cohort
+g <- table(res$gamma_cv)
+isum <- res$inf_summary
+n_ex <- function(sel, m) isum$excluding_zero[isum$selection == sel & isum$method == m]
+n_t <- function(sel, m) isum$terms[isum$selection == sel & isum$method == m]
+or2 <- sub(" .*", "", res$or_tab$all_13_factors[1])
+f2 <- function(x) sprintf("%.2f", x)
+f3 <- function(x) sprintf("%.3f", x)
+num <- function(x) if (x <= 10 && x == round(x)) c("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")[x + 1] else as.character(x)
+slope <- res$perf[, "Cal. slope"]
+pl <- res$placebo
+g_top <- names(g)[which.max(g)]
+g_when <- if (max(g) == length(res$gamma_cv)) "in every fold" else sprintf("in %d of ten folds", max(g))
+g_wide <- names(which.max(table(res$robustness$wide_grid$gamma)))
+shares <- res$prof |> distinct(profile, share) |> arrange(profile) |> pull(share)
+pc <- function(x) paste0(round(100 * x), "%")
+labs6 <- c(SYSBP = "SBP", DIABP = "DBP", TOTCHOL = "Chol.", BMI = "BMI", GLUCOSE = "Glucose", HEARTRTE = "Heart rate")
+```
+
+```{=html}
+<style>
+.quarto-layout-cell {min-width: 0;}
+.quarto-layout-cell .html-widget {width: 100% !important; max-width: 100%;}
+.cap {font-weight: 700; font-size: 1.18em; color: #004552; margin: 18px 0 4px;}
+.cap:first-child {margin-top: 6px;}
+.panel-tabset p {max-width: 1000px; line-height: 1.55;}
+.msg {border-left: 4px solid #00859B; padding: 6px 0 6px 14px; margin: 14px 0; max-width: 1000px;}
+.msg.p2 {border-left-color: #E07A5F;}
+.msg p {margin: 0;}
+</style>
+```
+
+::: panel-tabset
+
+## The project
+
+::: cap
+Can a published risk score guide the LASSO?
+:::
+
+Whether someone is offered a statin usually depends on a regression model, yet new risk models are fitted as if nothing were known beforehand. We asked whether the European SCORE2 equations, estimated on almost 680,000 people, can help a LASSO choose among 90 candidate terms in a much smaller Framingham sample, and whether that help also makes inference after selection more informative. A second part asks whether the latent risk profiles found by clustering carry new information and whether people remain in them over time.
+
+::: cap
+How the two parts fit together
+:::
+
+Part 1 runs along the top row and Part 2 along the bottom, both on the same participants, and the shaded boxes mark the steps that go beyond standard practice.
+
+![](project_overview.png){width=100% fig-alt="Overview of the two parts of the project"}
+
+## Data
+
+::: cap
+`r format(nrow(d), big.mark = ",")` participants followed for ten years
+:::
+
+We use the Framingham teaching extract that ships with the R package `riskCommunicator` and keep the first examination of everyone free of coronary heart disease and stroke with no missing predictor. The outcome is a first cardiovascular event within ten years, which `r sum(d$Y)` participants (`r sprintf("%.1f%%", 100 * mean(d$Y))`) suffered, while deaths from other causes count as non-events. Thirteen standardised risk factors and their pairwise interactions give 90 candidate terms, after setting missing cigarettes per day to zero for non-smokers and carrying missing antihypertensive treatment forward between examinations.
+
+::: cap
+Risk rises almost linearly on the logit scale
+:::
+
+Each point is the observed ten-year risk within an octile of one factor, by sex. Straight lines are what a logistic model expects, which already suggests that flexible models will add little.
+
+```{r}
+brk <- c(0.02, 0.05, 0.1, 0.2, 0.4)
+eda <- d |>
+  mutate(Sex = if_else(MALE == 1, "Men", "Women")) |>
+  select(Sex, Y, Age = AGE, `Systolic BP` = SYSBP, Cholesterol = TOTCHOL, BMI, Glucose = GLUCOSE, `Heart rate` = HEARTRTE) |>
+  pivot_longer(-c(Sex, Y), names_to = "factor") |>
+  group_by(factor, Sex) |> mutate(octile = ntile(value, 8)) |>
+  group_by(factor, Sex, octile) |>
+  summarise(x = median(value), risk = (sum(Y) + 0.5) / (n() + 1), n = n(), .groups = "drop") |>
+  mutate(factor = factor(factor, levels = c("Age", "Systolic BP", "Cholesterol", "BMI", "Glucose", "Heart rate")))
+p0 <- ggplot(eda, aes(x, qlogis(risk), colour = Sex, group = Sex,
+                      text = paste0(Sex, ", octile ", octile, "<br>median ", round(x), "<br>risk ", round(100 * risk, 1), "% (n = ", n, ")"))) +
+  geom_line() + geom_point(size = 1.5) +
+  facet_wrap(~ factor, scales = "free_x", nrow = 2) +
+  scale_y_continuous(breaks = qlogis(brk), labels = scales::percent(brk)) +
+  scale_colour_manual(values = c(Men = teal, Women = coral)) +
+  labs(x = NULL, y = "Observed 10-year CVD risk (logit scale)", colour = NULL) + theme_minimal()
+ggplotly(p0, tooltip = "text", height = 520) |> layout(margin = list(b = 70))
+```
+
+::: cap
+The analysed cohort
+:::
+
+One row per participant, with the latent profile that Part 2 assigns to each of them.
+
+```{r}
+d |> select(RANDID, AGE, MALE, SYSBP, DIABP, TOTCHOL, BMI, GLUCOSE, HEARTRTE, CURSMOKE, CIGPDAY, DIABETES, BPMEDS, educ, Y, profile) |>
+  datatable(rownames = FALSE, filter = "top", options = list(pageLength = 6, scrollX = TRUE),
+            caption = "Exam 1, complete cases. Y = CVD within ten years; profile = latent profile from the Gaussian mixture.")
+```
+
+## Prediction
+
+::: cap
+Every method predicts equally well
+:::
+
+Eight approaches were compared by nested ten-fold cross-validation, so that no held-out participant influenced how a model was built. The left panel shows discrimination and the right panel the difference in log-loss with the plain LASSO, with its 95% interval.
+
+```{r}
+#| layout-ncol: 2
+pf <- as_tibble(res$perf, rownames = "method") |> mutate(method = fct_reorder(method, AUC))
+p1 <- ggplot(pf, aes(AUC, method, text = paste0(method, "<br>AUC ", round(AUC, 3), "<br>Brier ", round(Brier, 4)))) +
+  geom_point(size = 3, colour = teal) +
+  labs(x = "Cross-validated AUC", y = NULL) + theme_minimal()
+ggplotly(p1, tooltip = "text")
+
+p2 <- ggplot(pf, aes(`vs LASSO`, method, text = paste0(method, "<br>difference ", round(`vs LASSO`, 4), " ± ", round(1.96 * SE, 4)))) +
+  geom_vline(xintercept = 0, linetype = 2) +
+  geom_errorbarh(aes(xmin = `vs LASSO` - 1.96 * SE, xmax = `vs LASSO` + 1.96 * SE), height = 0.2, colour = "grey60") +
+  geom_point(size = 3, colour = coral) +
+  labs(x = "Log-loss minus LASSO log-loss (negative = better)", y = NULL) + theme_minimal()
+ggplotly(p2, tooltip = "text")
+```
+
+The AUCs differ by a few thousandths and every interval covers zero. Even SCORE2 alone, merely recalibrated, comes close to models fitted on these very data.
+
+::: cap
+Calibration is where the methods part ways
+:::
+
+A slope above one means predictions that are too timid, as for the plain LASSO (`r f2(slope["LASSO"])`), whereas both SCORE2-informed LASSOs sit within a few hundredths of one.
+
+```{r}
+pf |> arrange(desc(AUC)) |> select(method, AUC, `Log-loss`, Brier, `Cal. slope`) |>
+  gt() |> fmt_number(columns = -method, decimals = 3) |> cols_label(method = "") |> cols_align("left", columns = method) |>
+  tab_options(table.font.size = px(14))
+```
+
+## Selection
+
+::: cap
+Trusting SCORE2 cuts the model from `r round(res$size["LASSO"])` to `r round(res$size["SCORE2-weighted LASSO"])` terms
+:::
+
+The weighted LASSO scales the penalty of each term by e<sup>−γ s<sub>j</sub></sup>, where s<sub>j</sub> measures how strongly SCORE2 supports it, so γ expresses how far the published score is trusted. Cross-validation chose γ = `r g_top`, the top of the grid, `r g_when`, and moved to `r g_wide` once the grid was widened. Each cell gives the share of the ten outer folds in which a term was selected, and an asterisk marks the terms informed by SCORE2.
+
+```{r}
+meth <- c("LASSO", "Adaptive LASSO", "SCORE2-weighted LASSO", "SCORE2-offset LASSO", "BMS")
+informed <- names(res$ext)[res$ext != 0]
+fq <- as_tibble(res$freq, rownames = "term") |>
+  pivot_longer(-term, names_to = "method", values_to = "freq") |>
+  group_by(term) |> filter(max(freq) >= 0.3) |> mutate(avg = mean(freq)) |> ungroup() |>
+  mutate(label = if_else(term %in% informed, paste0(term, " *"), term),
+         label = fct_reorder(label, -avg), method = factor(method, levels = rev(meth)))
+p_sel <- ggplot(fq, aes(label, method, fill = freq,
+                        text = paste0(term, " | ", method, "<br>selected in ", round(freq * 10), " of 10 folds",
+                                      if_else(term %in% informed, "<br>informed by SCORE2", "")))) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = if_else(freq > 0, sprintf("%.1f", freq), "")), size = 2.6) +
+  scale_fill_gradient(low = "white", high = teal, limits = c(0, 1)) +
+  labs(x = NULL, y = NULL, fill = "Share of\nfolds") + theme_minimal() +
+  theme(axis.text.x = element_text(angle = 50, hjust = 1, size = 8), panel.grid = element_blank())
+ggplotly(p_sel, tooltip = "text", height = 380) |> layout(margin = list(b = 120))
+```
+
+The plain and adaptive LASSO wander through interactions that change from fold to fold, whereas the weighted LASSO returns to the same six established factors every time. The offset LASSO, which penalises only departures from SCORE2, finds a slope of `r f2(res$offset_coef["SCORE2"])`, so the European score needs almost no rescaling in Framingham.
+
+## Placebos
+
+::: cap
+Is the help specific to SCORE2?
+:::
+
+To find out, we repeated the weighting with two fake scores, again tuned inside every fold. One hands the SCORE2 scores to random terms, and the other simply scores every main effect as one and every interaction as zero.
+
+```{r}
+#| layout-ncol: 2
+src <- c("SCORE2 scores", "Main-effects placebo", "Shuffled placebo", "20 further shuffles")
+gs <- bind_rows(tibble(source = src[1], gamma = res$gamma_cv),
+                tibble(source = src[2], gamma = pl$main_effects$gamma),
+                tibble(source = src[3], gamma = pl$permuted$gamma),
+                tibble(source = src[4], gamma = res$gamma_perm))
+lev <- sort(unique(c(0, 1, 2, 4, 8, gs$gamma)))
+gs <- gs |> mutate(gamma = factor(gamma, levels = lev)) |> count(source, gamma, .drop = FALSE) |>
+  complete(source = src, gamma = factor(lev, levels = lev), fill = list(n = 0)) |>
+  group_by(source) |> mutate(share = n / sum(n)) |> ungroup() |>
+  mutate(source = factor(source, levels = rev(src)))
+p_g <- ggplot(gs, aes(gamma, source, fill = share,
+                      text = paste0(source, "<br>γ = ", gamma, " chosen ", n, if_else(source == src[4], " of 20 times", " of 10 folds")))) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = if_else(n > 0, as.character(n), "")), size = 3.4) +
+  scale_fill_gradient(low = "white", high = teal, limits = c(0, 1)) +
+  labs(x = "γ chosen by cross-validation", y = NULL, fill = "Share") + theme_minimal() + theme(panel.grid = element_blank())
+ggplotly(p_g, tooltip = "text")
+
+tibble(Method = c("Plain LASSO", "SCORE2-weighted LASSO", "Main-effects placebo", "Shuffled placebo"),
+       AUC = c(res$perf["LASSO", "AUC"], res$perf["SCORE2-weighted LASSO", "AUC"], pl$main_effects$perf["AUC"], pl$permuted$perf["AUC"]),
+       Brier = c(res$perf["LASSO", "Brier"], res$perf["SCORE2-weighted LASSO", "Brier"], pl$main_effects$perf["Brier"], pl$permuted$perf["Brier"]),
+       Terms = c(res$size["LASSO"], res$size["SCORE2-weighted LASSO"], pl$main_effects$perf["terms"], pl$permuted$perf["terms"]),
+       dll = 1000 * c(0, res$perf["SCORE2-weighted LASSO", "vs LASSO"], pl$main_effects$perf["vs LASSO"], pl$permuted$perf["vs LASSO"])) |>
+  gt() |> fmt_number(AUC, decimals = 3) |> fmt_number(Brier, decimals = 4) |> fmt_number(c(Terms, dll), decimals = 1) |>
+  cols_label(Method = "", dll = "Δ log-loss ×10³") |> cols_align("left", columns = Method) |>
+  tab_header(title = "Nested cross-validation") |>
+  tab_source_note("Δ log-loss is the difference with the plain LASSO, negative values being better.") |>
+  tab_options(table.font.size = px(14), table.width = pct(100))
+```
+
+Random scores are rejected as they should be, with γ falling back to zero or one in every fold and in `r sum(res$gamma_perm <= 1)` of twenty further reshuffles. The main-effects placebo, however, does as well as SCORE2 with about `r round(pl$main_effects$perf["terms"])` terms, so most of the help comes from trusting main effects more than interactions, while the values of SCORE2 mainly make the model sparser.
+
+## Inference
+
+::: cap
+A shorter selection does not sharpen the intervals
+:::
+
+P-values read off a model chosen for its strongest-looking terms are invalid, so we compared four ways of estimating the `r n_t("SCORE2-weighted LASSO", "Naive refit")` terms that the SCORE2-weighted LASSO selects: the naive refit as a reference, a clean sample split, selective inference and Bayesian model averaging. Long intervals are cut at the edges of the plot.
+
+```{r}
+inf <- res$inf_w |> filter(in_full) |> droplevels() |> mutate(PIP = res$pip[as.character(term)])
+p3 <- ggplot(inf, aes(est, term, colour = method,
+                      text = paste0(term, "<br>", method, ": ", round(est, 2), " [", round(lo, 2), ", ", round(hi, 2), "]",
+                                    "<br>posterior inclusion probability ", round(PIP, 2)))) +
+  geom_vline(xintercept = 0, linetype = 2, colour = "grey50") +
+  geom_point(position = position_dodge(width = 0.6)) +
+  geom_errorbarh(aes(xmin = pmax(lo, -1), xmax = pmin(hi, 1.2)), height = 0, position = position_dodge(width = 0.6)) +
+  scale_colour_manual(values = c("grey40", coral, teal, navy)) +
+  coord_cartesian(xlim = c(-1, 1.2)) +
+  labs(x = "Log-odds ratio per SD", y = NULL, colour = NULL) + theme_minimal()
+ggplotly(p3, tooltip = "text", height = 540) |> layout(legend = list(orientation = "h", x = 0, y = 1.07), margin = list(t = 50, b = 85))
+```
+
+Selective intervals are many times wider than naive ones after either LASSO, and for age and sex they even run to minus infinity, a sign of numerical fragility once the strongest terms are almost unpenalised. On a clean split, the SCORE2-guided selection confirms `r num(n_ex("SCORE2-weighted LASSO", "Sample splitting"))` effects with `r num(n_t("SCORE2-weighted LASSO", "Sample splitting"))` terms, against `r num(n_ex("LASSO", "Sample splitting"))` with `r n_t("LASSO", "Sample splitting")` for the plain LASSO.
+
+```{r}
+res$inf_summary |> select(-median_width) |>
+  pivot_wider(names_from = method, values_from = c(terms, excluding_zero)) |>
+  transmute(Selection = selection, Terms = `terms_Naive refit`,
+            Naive = `excluding_zero_Naive refit`, Split = `excluding_zero_Sample splitting`,
+            Selective = `excluding_zero_Selective inference`, BMA = `excluding_zero_BMA (95% credible)`) |>
+  gt() |> tab_header(title = "Selected terms whose 95% interval excludes zero") |>
+  tab_source_note(sprintf("Sample splitting selects %d and %d terms on its first half.",
+                          n_t("LASSO", "Sample splitting"), n_t("SCORE2-weighted LASSO", "Sample splitting"))) |>
+  tab_options(table.font.size = px(14))
+```
+
+::: cap
+Hypotheses fixed in advance need no correction for selection
+:::
+
+SCORE2 implies that four risk factors lose strength with age, so these interactions were tested directly, with Holm's method for the four tests. Only the weakening of the cholesterol effect is nominally significant, and it becomes borderline after correction.
+
+```{r}
+res$pre_tab |>
+  transmute(Interaction = term, SCORE2 = sprintf("%.3f", SCORE2), Framingham = sprintf("%.3f", estimate),
+            `95% CI` = sprintf("%.2f to %.2f", lo, hi), p = sprintf("%.3f", p), `Holm p` = sprintf("%.3f", p_holm)) |>
+  gt() |> tab_header(title = "Age interactions fixed in advance from SCORE2") |>
+  tab_options(table.font.size = px(14))
+```
+
+## Latent profiles
+
+::: cap
+Three profiles a clinician would recognise
+:::
+
+Part 2 turns from coefficients to people. A Gaussian mixture on six risk factors, adjusted for age and sex, settled on three components: a typical profile (`r pc(shares[1])`), a raised-pressure profile (`r pc(shares[2])`) and a small hyperglycaemic one (`r pc(shares[3])`).
+
+```{r}
+#| layout-ncol: 2
+R1 <- as_tibble(res$R1) |> mutate(profile = res$prof_names[res$profile], cvd = if_else(res$Y == 1, "CVD within 10 y", "no event"))
+plot_ly(R1, x = ~SYSBP, y = ~BMI, z = ~GLUCOSE, color = ~profile, type = "scatter3d", mode = "markers",
+        marker = list(size = 2), text = ~paste("Profile", profile, "<br>", cvd), hoverinfo = "text") |>
+  layout(scene = list(xaxis = list(title = "SBP (adj.)"), yaxis = list(title = "BMI (adj.)"), zaxis = list(title = "Glucose (adj.)")))
+
+pm <- res$prof |> mutate(variable = factor(labs6[variable], levels = labs6),
+                         prof = paste0(res$prof_names[profile], " (", round(100 * share), "%)"))
+p_pm <- ggplot(pm, aes(variable, prof, fill = mean, text = paste0(prof, "<br>", variable, ": ", round(mean, 2), " SD"))) +
+  geom_tile(colour = "white") + geom_text(aes(label = sprintf("%.1f", mean)), size = 3.2) +
+  scale_fill_gradient2(low = navy, mid = "white", high = coral, limits = c(-1, 1), oob = scales::squish) +
+  labs(x = NULL, y = NULL, fill = "Mean\n(SD)") + theme_minimal() +
+  theme(panel.grid = element_blank(), axis.text.x = element_text(angle = 30, hjust = 1))
+ggplotly(p_pm, tooltip = "text")
+```
+
+Rotate the cloud to see the hyperglycaemic group separate along glucose. The heatmap gives each profile's mean in standard deviations from what is typical at the person's age and sex.
+
+::: cap
+Most of their excess risk is already explained
+:::
+
+Ten-year risk roughly doubles from one profile to the next, but once all thirteen factors are adjusted for, only the raised-pressure profile keeps an excess (odds ratio `r or2`), and out of sample the gain stays within one standard error.
+
+```{r}
+res$prof_tab |>
+  transmute(Profile = res$prof_names[profile], n, Age = age, `Men %` = 100 * men, `Smokers %` = 100 * smokers,
+            `Diabetes %` = 100 * diabetes, `BP meds %` = 100 * bp_meds, `SBP` = sbp, BMI = bmi, Glucose = glucose,
+            `Heart rate` = heart_rate, `10-y CVD %` = 100 * cvd10) |>
+  gt() |> fmt_number(columns = -c(Profile, n), decimals = 1) |>
+  tab_header(title = "Profile characteristics on the original scale") |> tab_options(table.font.size = px(13))
+```
+
+## Stability
+
+::: cap
+Most atypical people do not stay atypical
+:::
+
+The same mixture was applied to the participants seen again about twelve years later. The left panel shows where each exam-1 profile ended up, and the right panel how much of each factor's variation is stable within a person.
+
+```{r}
+#| layout-ncol: 2
+tr <- res$trans |> mutate(exam1 = factor(res$prof_names[as.integer(exam1)], levels = rev(res$prof_names)),
+                          exam3 = factor(res$prof_names[as.integer(exam3)], levels = res$prof_names))
+p_tr <- ggplot(tr, aes(exam3, exam1, fill = Freq, text = paste0(exam1, " → ", exam3, ": ", round(100 * Freq), "%"))) +
+  geom_tile(colour = "white") + geom_text(aes(label = paste0(round(100 * Freq), "%")), size = 3.4) +
+  scale_fill_gradient(low = "white", high = teal, limits = c(0, 1)) +
+  labs(x = "Profile at exam 3", y = "Profile at exam 1", fill = "Share") + theme_minimal() + theme(panel.grid = element_blank())
+ggplotly(p_tr, tooltip = "text")
+
+ic <- tibble(factor = labs6[names(res$icc)], icc = res$icc) |> mutate(factor = fct_reorder(factor, icc))
+plot_ly(ic, x = ~icc, y = ~factor, type = "bar", marker = list(color = teal),
+        text = ~sprintf("%.2f", icc), textposition = "outside", hoverinfo = "none") |>
+  layout(xaxis = list(title = "Intra-class correlation", range = c(0, 1)), yaxis = list(title = ""))
+```
+
+Agreement beyond chance is modest (κ = `r f2(res$kappas[2])`) and both atypical profiles keep barely half of their members. BMI is a stable trait, but glucose and heart rate vary at least as much within a person as between people, so a profile read from one visit is closer to a state than to a trait.
+
+## Key messages
+
+::: {.msg}
+**Prediction is settled by a few established factors.** Every method, from SCORE2 alone to a GAM, reaches a cross-validated AUC between `r f3(min(res$perf[, "AUC"]))` and `r f3(max(res$perf[, "AUC"]))`.
+:::
+
+::: {.msg}
+**SCORE2 makes the model leaner, mostly by favouring main effects.** The weighted LASSO keeps `r round(res$size["SCORE2-weighted LASSO"])` terms instead of `r round(res$size["LASSO"])` with the same accuracy, yet a placebo that simply favours main effects does as well with `r round(pl$main_effects$perf["terms"])`.
+:::
+
+::: {.msg}
+**A leaner model does not make inference sharper.** Selective intervals stay wide after both selections, and on a clean split each confirms only a handful of effects. Hypotheses fixed in advance avoid the problem altogether.
+:::
+
+::: {.msg .p2}
+**Latent profiles describe states rather than traits.** They add nothing out of sample and recur only weakly twelve years later (κ = `r f2(res$kappas[2])`), because the factors that define them fluctuate within a person.
+:::
+
+```{r}
+km <- tibble(model = c("Plain LASSO", "Adaptive LASSO", "SCORE2-weighted LASSO", "Main-effects placebo", "Shuffled placebo", "Classic seven factors"),
+             terms = c(res$size["LASSO"], res$size["Adaptive LASSO"], res$size["SCORE2-weighted LASSO"],
+                       pl$main_effects$perf["terms"], pl$permuted$perf["terms"], 7),
+             auc = c(res$perf["LASSO", "AUC"], res$perf["Adaptive LASSO", "AUC"], res$perf["SCORE2-weighted LASSO", "AUC"],
+                     pl$main_effects$perf["AUC"], pl$permuted$perf["AUC"], res$perf["Classic 7 factors", "AUC"]),
+             kind = c("LASSO", "LASSO", "SCORE2", "Placebo", "Placebo", "Benchmark"),
+             pos = c("top left", "bottom center", "top center", "top right", "bottom right", "bottom center"))
+plot_ly(km, x = ~terms, y = ~auc, type = "scatter", mode = "markers+text", text = ~model, textposition = ~pos,
+        color = ~kind, colors = c(LASSO = "grey45", SCORE2 = teal, Placebo = coral, Benchmark = navy),
+        marker = list(size = 11), hovertemplate = "%{text}<br>%{x:.1f} terms, AUC %{y:.3f}<extra></extra>", height = 420) |>
+  layout(xaxis = list(title = "Average number of selected terms", range = c(0, 32)),
+         yaxis = list(title = "Cross-validated AUC", range = c(0.74, 0.80)), showlegend = FALSE, margin = list(t = 50, b = 70),
+         title = list(text = "Same accuracy with very different model sizes", font = list(size = 15)))
+```
+
+:::
